@@ -1,0 +1,9 @@
+.venv/
+.idea/
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.exe
+*.zip
+lockfile

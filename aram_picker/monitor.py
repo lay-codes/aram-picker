@@ -10,8 +10,8 @@ class ChampSelectMonitor:
     STATE_SWAPPED = "SWAPPED"
 
     SWAP_COOLDOWN = 5.0
-    SWAP_VERIFY_TIMEOUT = 2.0
     SWAP_MAX_WAIT = 8.0
+    SWAP_MAX_ATTEMPTS = 3
     SWAPPED_DISPLAY_DURATION = 1.0
     FAIL_THRESHOLD = 5
 
@@ -39,15 +39,15 @@ class ChampSelectMonitor:
         self._display_target = None
         self.last_swap_time = 0.0
         self._retry_after = 0.0
-        self._swap_verify_deadline = 0.0
+        self._swap_attempts = 0
         self._swapped_at = 0.0
         self._swap_started_at = 0.0
         self._swap_epoch = 0
-        self._swap_http_succeeded = False
 
         self._fail_count = 0
         self._was_connected = None
         self.auto_accept_enabled = False
+        self._accept_epoch = 0
         self._ready_check_accepted = False
 
         self.on_enter = None
@@ -66,6 +66,7 @@ class ChampSelectMonitor:
                 "display_target": dict(self._display_target) if self._display_target else None,
                 "state": self.state,
                 "countdown": self.countdown,
+                "my_champion_id": self._my_champion_id,
                 "my_champion_name": (
                     self.name_mapper.get_name(self._my_champion_id)
                     if self._my_champion_id
@@ -73,6 +74,7 @@ class ChampSelectMonitor:
                 ),
                 "bench_enabled": self.bench_enabled,
                 "cooldown_remaining": self.get_cooldown_remaining(),
+                "retry_remaining": max(0.0, self._retry_after - self._clock()),
                 "is_cooldown_over": self._is_cooldown_over(),
             }
 
@@ -91,14 +93,20 @@ class ChampSelectMonitor:
 
     def set_auto_accept(self, enabled):
         with self._lock:
+            if enabled != self.auto_accept_enabled:
+                self._accept_epoch += 1
             self.auto_accept_enabled = enabled
             if not enabled:
                 self._ready_check_accepted = False
 
-    def request_swap(self, index):
+    def request_swap(self, index, *, expected_id=None):
         job = None
         with self._lock:
-            if not self.in_champ_select or not self.bench_enabled:
+            if (
+                self._stop_event.is_set()
+                or not self.in_champ_select
+                or not self.bench_enabled
+            ):
                 return False
             if self.state == self.STATE_SWAPPING:
                 return False
@@ -106,13 +114,22 @@ class ChampSelectMonitor:
                 return False
 
             champion = dict(self.available_champions[index])
+            # 界面与轮询异步刷新，旧卡片不能操作同一位置的新英雄。
+            if expected_id is not None and champion["id"] != expected_id:
+                self._log("替补席已变化，请重新选择")
+                return False
+            if champion["id"] == self._my_champion_id:
+                return False
+            if self.pending_target and self.pending_target["id"] == champion["id"]:
+                return self.cancel_pending()
+            self._swap_attempts = 0
+            self._retry_after = 0.0
             self.pending_target = champion
             self._display_target = champion
 
             if self._is_cooldown_over():
                 job = self._prepare_swap_locked()
             else:
-                self._retry_after = 0.0
                 self._set_state(self.STATE_PENDING)
                 remaining = self.get_cooldown_remaining()
                 self._log(f"冷却中，已登记: {champion['name']} (剩 {remaining:.1f}s)")
@@ -129,9 +146,7 @@ class ChampSelectMonitor:
             ):
                 return False
             name = self.pending_target["name"]
-            self.pending_target = None
-            self._display_target = None
-            self._set_state(self.STATE_READY)
+            self._clear_target_locked()
         self._log(f"已取消: {name}")
         return True
 
@@ -185,6 +200,11 @@ class ChampSelectMonitor:
             self._stop_event.wait(1)
             return
 
+        if not session.get("benchEnabled"):
+            if self.in_champ_select:
+                self._leave_champ_select()
+            return
+
         if not self.in_champ_select:
             self._enter_champ_select()
         self._parse_session(session)
@@ -204,18 +224,33 @@ class ChampSelectMonitor:
             self._leave_champ_select()
 
     def _check_ready_check(self):
-        if not self.auto_accept_enabled:
-            return
-        ready, _ = self.lcu.get("/lol-matchmaking/v1/ready-check")
-        if isinstance(ready, dict) and ready.get("state") == "InProgress":
+        with self._lock:
+            if not self.auto_accept_enabled or self._stop_event.is_set():
+                return
+            epoch = self._accept_epoch
+        ready, status = self.lcu.get("/lol-matchmaking/v1/ready-check")
+        with self._lock:
+            # 查询期间可能关闭了开关，甚至关闭后又重新打开。
+            if epoch != self._accept_epoch or self._stop_event.is_set():
+                return
+            if status == 404:
+                self._ready_check_accepted = False
+                return
+            if status != 200 or not isinstance(ready, dict):
+                return
+            if ready.get("state") != "InProgress":
+                self._ready_check_accepted = False
+                return
             if self._ready_check_accepted:
                 return
-            success, _, _ = self.lcu.post("/lol-matchmaking/v1/ready-check/accept")
-            if success:
-                self._ready_check_accepted = True
-                self._log("已自动接受对局")
-        else:
-            self._ready_check_accepted = False
+            if ready.get("playerResponse") in ("Accepted", "Declined"):
+                return
+        success, _, _ = self.lcu.post("/lol-matchmaking/v1/ready-check/accept")
+        if success:
+            with self._lock:
+                if epoch == self._accept_epoch:
+                    self._ready_check_accepted = True
+            self._log("已自动接受对局")
 
     def _enter_champ_select(self):
         with self._lock:
@@ -224,11 +259,11 @@ class ChampSelectMonitor:
             self._display_target = None
             self.last_swap_time = 0.0
             self._retry_after = 0.0
-            self._swap_verify_deadline = 0.0
+            self._swap_attempts = 0
+            self._ready_check_accepted = False
             self._swapped_at = 0.0
             self._swap_started_at = 0.0
             self._swap_epoch += 1
-            self._swap_http_succeeded = False
             self._set_state(self.STATE_READY)
         self._log("进入选人阶段")
         if self.on_enter:
@@ -244,7 +279,7 @@ class ChampSelectMonitor:
             self.pending_target = None
             self._display_target = None
             self._swap_epoch += 1
-            self._swap_http_succeeded = False
+            self._retry_after = 0.0
             self._set_state(self.STATE_IDLE)
         self._log("选人阶段结束")
         if self.on_leave:
@@ -283,57 +318,35 @@ class ChampSelectMonitor:
         job = None
         with self._lock:
             now = self._clock()
-            if self.state == self.STATE_SWAPPING and self.pending_target:
-                target_id = self.pending_target["id"]
-                target_name = self.pending_target["name"]
-
-                if self._my_champion_id == target_id:
-                    self.last_swap_time = now
-                    self._display_target = dict(self.pending_target)
-                    self.pending_target = None
-                    self._swap_http_succeeded = False
-                    self._swapped_at = now
-                    self._set_state(self.STATE_SWAPPED)
-                    self._log(f"已交换: {target_name}")
-                    return
-
-                still_on_bench = any(
-                    champion["id"] == target_id for champion in self.available_champions
-                )
-                if not still_on_bench:
-                    if self._swap_http_succeeded:
-                        if now >= self._swap_verify_deadline:
-                            if now - self._swap_started_at < self.SWAP_MAX_WAIT:
-                                self._swap_verify_deadline = now + self.SWAP_VERIFY_TIMEOUT
-                            else:
-                                self._cancel_failed_swap_locked()
-                                self._log(f"交换验证超时: {target_name}，已取消")
-                        return
-                    self._cancel_failed_swap_locked()
-                    self._log(f"{target_name} 被队友换走，交换失败")
-                    return
-
-                if now >= self._swap_verify_deadline:
-                    self._swap_http_succeeded = False
-                    self._set_state(self.STATE_PENDING)
-                    self._retry_after = now + 0.5
-                    self._log(f"交换超时: {target_name}，0.5s 后重试")
-                return
-
             if self.state == self.STATE_SWAPPED:
                 if now - self._swapped_at >= self.SWAPPED_DISPLAY_DURATION:
-                    self._display_target = None
-                    self._set_state(self.STATE_READY)
+                    self._clear_target_locked()
                 return
 
-            if self.state == self.STATE_PENDING and self.pending_target:
-                target_id = self.pending_target["id"]
-                still_available = any(
-                    champion["id"] == target_id for champion in self.available_champions
-                )
-                if not still_available and self._my_champion_id != target_id:
-                    name = self.pending_target["name"]
-                    self._cancel_failed_swap_locked()
+            if not self.pending_target or self._stop_event.is_set():
+                return
+            target_id = self.pending_target["id"]
+            name = self.pending_target["name"]
+            if not self.bench_enabled:
+                self._clear_target_locked()
+                self._log("替补席已关闭，已取消交换")
+            elif self._my_champion_id == target_id:
+                # 请求超时或等待冷却时，客户端也可能已经完成交换。
+                self.last_swap_time = now
+                self._display_target = self.pending_target
+                self.pending_target = None
+                self._retry_after = 0.0
+                self._swapped_at = now
+                self._set_state(self.STATE_SWAPPED)
+                self._log(f"已交换: {name}")
+            elif self.state == self.STATE_SWAPPING:
+                # 成功响应后只等待客户端确认，避免重复发起同一个交换。
+                if now - self._swap_started_at >= self.SWAP_MAX_WAIT:
+                    self._clear_target_locked()
+                    self._log(f"交换验证超时: {name}，已取消")
+            elif self.state == self.STATE_PENDING:
+                if not self._on_bench(target_id):
+                    self._clear_target_locked()
                     self._log(f"{name} 被队友换走，已取消等待")
                 elif self._is_cooldown_over() and now >= self._retry_after:
                     job = self._prepare_swap_locked()
@@ -341,16 +354,16 @@ class ChampSelectMonitor:
         if job:
             self._start_swap_request(*job)
 
+    def _on_bench(self, champion_id):
+        return any(item["id"] == champion_id for item in self.available_champions)
+
     def _prepare_swap_locked(self):
-        champion = dict(self.pending_target)
         self._swap_epoch += 1
-        epoch = self._swap_epoch
-        now = self._clock()
-        self._swap_http_succeeded = False
-        self._swap_started_at = now
-        self._swap_verify_deadline = now + 3.0
+        self._swap_attempts += 1
+        self._retry_after = 0.0
+        self._swap_started_at = self._clock()
         self._set_state(self.STATE_SWAPPING)
-        return champion, epoch
+        return dict(self.pending_target), self._swap_epoch
 
     def _start_swap_request(self, champion, epoch):
         self._log(f"交换中: {champion['name']}...")
@@ -360,33 +373,55 @@ class ChampSelectMonitor:
             daemon=True,
         ).start()
 
-    def _execute_swap_http(self, champion, epoch):
-        success, status, body = self.lcu.post(
-            f"/lol-champ-select/v1/session/bench/swap/{champion['id']}"
+    def _active_swap(self, epoch):
+        return (
+            not self._stop_event.is_set()
+            and self.in_champ_select
+            and self.state == self.STATE_SWAPPING
+            and epoch == self._swap_epoch
         )
+
+    def _execute_swap_http(self, champion, epoch):
+        target_id = champion["id"]
         with self._lock:
-            # 网络请求返回时可能已经离开选人界面，旧结果不能再改状态
+            if not self._active_swap(epoch):
+                return
             if (
-                not self.in_champ_select
-                or self.state != self.STATE_SWAPPING
-                or epoch != self._swap_epoch
+                not self.bench_enabled
+                or not self._on_bench(target_id)
+                or self._my_champion_id == target_id
             ):
+                self._clear_target_locked()
+                self._log("选人状态已变化，已取消交换")
                 return
-            if success:
-                self._swap_http_succeeded = True
-                self._swap_verify_deadline = self._clock() + self.SWAP_VERIFY_TIMEOUT
+
+        success, status, body = self.lcu.post(
+            f"/lol-champ-select/v1/session/bench/swap/{target_id}"
+        )
+        if success:
+            return
+
+        with self._lock:
+            if not self._active_swap(epoch):
                 return
-            self._swap_http_succeeded = False
-            self._set_state(self.STATE_PENDING)
-            self._retry_after = self._clock() + 0.5
+            message = ""
+            if isinstance(body, dict):
+                message = body.get("message") or body.get("error")
+            reason = f"交换失败({status}): {message or '未知错误'}"
+            transient = status == 0 or 500 <= status < 600
+            if transient and self._swap_attempts < self.SWAP_MAX_ATTEMPTS:
+                delay = self._swap_attempts
+                self._retry_after = self._clock() + delay
+                self._set_state(self.STATE_PENDING)
+                self._log(f"{reason}，{delay}s 后重试")
+            else:
+                self._clear_target_locked()
+                self._log(f"{reason}，已停止尝试")
 
-        message = body.get("message") or body.get("error") if isinstance(body, dict) else ""
-        self._log(f"交换失败({status}): {message or '未知错误'}，0.5s 后重试")
-
-    def _cancel_failed_swap_locked(self):
+    def _clear_target_locked(self):
         self.pending_target = None
         self._display_target = None
-        self._swap_http_succeeded = False
+        self._retry_after = 0.0
         self._set_state(self.STATE_READY)
 
     def _set_state(self, new_state):
