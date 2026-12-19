@@ -151,7 +151,11 @@ class ChampionNameMapper:
     def _load_cache(self):
         try:
             data = json.loads(self.cache_file.read_text(encoding="utf-8"))
-            self.name_map = {int(key): value for key, value in data.items()}
+            self.name_map = {
+                int(key): value.strip()
+                for key, value in data.items()
+                if key.isdecimal() and isinstance(value, str) and value.strip()
+            }
             return bool(self.name_map)
         except (OSError, ValueError, TypeError, AttributeError):
             return False

@@ -12,6 +12,7 @@ class ChampSelectMonitor:
     SWAP_COOLDOWN = 5.0
     SWAP_MAX_WAIT = 8.0
     SWAP_MAX_ATTEMPTS = 3
+    ACCEPT_MAX_ATTEMPTS = 3
     SWAPPED_DISPLAY_DURATION = 1.0
     FAIL_THRESHOLD = 5
 
@@ -29,6 +30,7 @@ class ChampSelectMonitor:
         self._thread = None
 
         self.in_champ_select = False
+        self._game_id = None
         self.available_champions = []
         self.countdown = 0
         self.bench_enabled = False
@@ -48,7 +50,7 @@ class ChampSelectMonitor:
         self._was_connected = None
         self.auto_accept_enabled = False
         self._accept_epoch = 0
-        self._ready_check_accepted = False
+        self._accept_attempts_left = self.ACCEPT_MAX_ATTEMPTS
 
         self.on_enter = None
         self.on_leave = None
@@ -97,7 +99,7 @@ class ChampSelectMonitor:
                 self._accept_epoch += 1
             self.auto_accept_enabled = enabled
             if not enabled:
-                self._ready_check_accepted = False
+                self._accept_attempts_left = self.ACCEPT_MAX_ATTEMPTS
 
     def request_swap(self, index, *, expected_id=None):
         job = None
@@ -111,6 +113,8 @@ class ChampSelectMonitor:
             if self.state == self.STATE_SWAPPING:
                 return False
             if not 0 <= index < len(self.available_champions):
+                if expected_id is not None:
+                    self._log("替补席已变化，请重新选择")
                 return False
 
             champion = dict(self.available_champions[index])
@@ -155,7 +159,9 @@ class ChampSelectMonitor:
             try:
                 self._poll_once()
             except Exception as error:
+                self._pause_bench()
                 self._log(f"监控异常: {error}")
+                self._stop_event.wait(1)
             self._stop_event.wait(0.2)
 
     def _poll_once(self):
@@ -176,7 +182,22 @@ class ChampSelectMonitor:
                     self._log("无法加载英雄中文名，将暂时显示英雄编号")
 
         session, status = self.lcu.get("/lol-champ-select/v1/session")
-        if status == 0:
+        if status == 401:
+            self._log("客户端认证已失效，正在重新连接...")
+            self.lcu.reset()
+            self._mark_disconnected()
+            return
+
+        if status == 404:
+            self._fail_count = 0
+            if self.in_champ_select:
+                self._leave_champ_select()
+            self._check_ready_check()
+            self._stop_event.wait(1)
+            return
+
+        if status != 200 or not isinstance(session, dict):
+            self._pause_bench()
             self._fail_count += 1
             if self._fail_count >= self.FAIL_THRESHOLD:
                 self._log("客户端连接中断，正在重新连接...")
@@ -186,35 +207,39 @@ class ChampSelectMonitor:
                 self._stop_event.wait(1)
             return
 
-        if status == 401:
-            self._log("客户端认证已失效，正在重新连接...")
-            self.lcu.reset()
-            self._mark_disconnected()
-            return
-
         self._fail_count = 0
-        if not isinstance(session, dict):
-            if self.in_champ_select:
-                self._leave_champ_select()
-            self._check_ready_check()
-            self._stop_event.wait(1)
-            return
-
+        self._accept_attempts_left = self.ACCEPT_MAX_ATTEMPTS
         if not session.get("benchEnabled"):
             if self.in_champ_select:
                 self._leave_champ_select()
             return
 
+        game_id = session.get("gameId")
+        if game_id and self._game_id and game_id != self._game_id:
+            self._leave_champ_select()
         if not self.in_champ_select:
             self._enter_champ_select()
+        if game_id:
+            self._game_id = game_id
         self._parse_session(session)
         self._tick()
         if self.on_update:
             self.on_update()
 
+    def _pause_bench(self):
+        with self._lock:
+            if not self.bench_enabled:
+                return
+            self.bench_enabled = False
+            if self.pending_target:
+                self._clear_target_locked()
+                self._log("选人信息中断，已停止换人，请在客户端确认当前英雄")
+            if self.on_update:
+                self.on_update()
+
     def _mark_disconnected(self):
         self._fail_count = 0
-        self._ready_check_accepted = False
+        self._accept_attempts_left = self.ACCEPT_MAX_ATTEMPTS
         previous_state = self._was_connected
         self._was_connected = False
         if previous_state is not False:
@@ -234,23 +259,31 @@ class ChampSelectMonitor:
             if epoch != self._accept_epoch or self._stop_event.is_set():
                 return
             if status == 404:
-                self._ready_check_accepted = False
+                self._accept_attempts_left = self.ACCEPT_MAX_ATTEMPTS
                 return
             if status != 200 or not isinstance(ready, dict):
                 return
             if ready.get("state") != "InProgress":
-                self._ready_check_accepted = False
+                self._accept_attempts_left = self.ACCEPT_MAX_ATTEMPTS
                 return
-            if self._ready_check_accepted:
+            if not self._accept_attempts_left:
                 return
             if ready.get("playerResponse") in ("Accepted", "Declined"):
                 return
-        success, _, _ = self.lcu.post("/lol-matchmaking/v1/ready-check/accept")
-        if success:
-            with self._lock:
-                if epoch == self._accept_epoch:
-                    self._ready_check_accepted = True
-            self._log("已自动接受对局")
+        success, status, _ = self.lcu.post("/lol-matchmaking/v1/ready-check/accept")
+        with self._lock:
+            if epoch != self._accept_epoch or self._stop_event.is_set():
+                return
+            if success:
+                self._accept_attempts_left = 0
+                self._log("已自动接受对局")
+                return
+            if status == 0 or 500 <= status < 600:
+                self._accept_attempts_left -= 1
+            else:
+                self._accept_attempts_left = 0
+            if not self._accept_attempts_left:
+                self._log(f"自动接受失败({status})，请在客户端手动确认")
 
     def _enter_champ_select(self):
         with self._lock:
@@ -260,7 +293,6 @@ class ChampSelectMonitor:
             self.last_swap_time = 0.0
             self._retry_after = 0.0
             self._swap_attempts = 0
-            self._ready_check_accepted = False
             self._swapped_at = 0.0
             self._swap_started_at = 0.0
             self._swap_epoch += 1
@@ -272,6 +304,7 @@ class ChampSelectMonitor:
     def _leave_champ_select(self):
         with self._lock:
             self.in_champ_select = False
+            self._game_id = None
             self.available_champions = []
             self.countdown = 0
             self.bench_enabled = False
@@ -309,6 +342,17 @@ class ChampSelectMonitor:
                 )
 
         with self._lock:
+            # 客户端手动换人时，原英雄和目标英雄会互换位置。
+            if (
+                self._my_champion_id
+                and my_champion_id != self._my_champion_id
+                and self._on_bench(my_champion_id)
+                and any(item["id"] == self._my_champion_id for item in available)
+            ):
+                self.last_swap_time = self._clock()
+                if self.pending_target and self.pending_target["id"] != my_champion_id:
+                    self._clear_target_locked()
+                    self._log("当前英雄已更换，已取消原来的选择")
             self.countdown = countdown
             self._my_champion_id = my_champion_id
             self.bench_enabled = bool(session.get("benchEnabled", False))

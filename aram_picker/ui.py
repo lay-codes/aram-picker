@@ -329,6 +329,14 @@ class App(ctk.CTk):
         if not self._in_champ_select:
             return
         snapshot = self.monitor.get_state_snapshot()
+        if not snapshot["bench_enabled"]:
+            self.status_label.configure(text="正在重新获取选人信息...", text_color="#FFD93D")
+            self.countdown_label.configure(text="")
+            self.state_label.configure(text="状态: 暂停", text_color="gray")
+            for card in self._champ_rows:
+                card["frame"].grid_remove()
+            self._last_signature = None
+            return
         countdown = snapshot["countdown"]
         self.countdown_label.configure(text=f"{countdown}s" if countdown > 0 else "")
 

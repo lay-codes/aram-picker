@@ -63,6 +63,64 @@ class MonitorTests(unittest.TestCase):
         self.assertIsNone(self.m.pending_target)
         self.lcu.post.assert_not_called()
 
+    def test_manual_bench_swap_starts_cooldown(self):
+        self.poll(ids=(3, 2), mine=1)
+        self.assertEqual(self.m.get_cooldown_remaining(), 5)
+        self.m.request_swap(1)
+        self.lcu.post.assert_not_called()
+        self.now += 5
+        self.poll(ids=(3, 2), mine=1)
+        self.lcu.post.assert_called_once_with("/lol-champ-select/v1/session/bench/swap/2")
+
+    def test_manual_swap_cancels_previous_choice(self):
+        self.m.last_swap_time = self.now
+        self.m.request_swap(0)
+        self.now += 5
+        self.poll(ids=(1, 3), mine=2)
+        self.assertIsNone(self.m.pending_target)
+        self.lcu.post.assert_not_called()
+
+    def test_new_game_discards_pending_even_if_no_leave_was_seen(self):
+        self.lcu.get.return_value = (dict(session(), gameId=901), 200)
+        self.m._poll_once()
+        self.m.last_swap_time = self.now
+        self.m.request_swap(0)
+        self.now += 6
+        self.lcu.get.return_value = (dict(session(), gameId=902), 200)
+        self.m._poll_once()
+        self.assertIsNone(self.m.pending_target)
+        self.lcu.post.assert_not_called()
+
+    def test_failed_poll_blocks_clicks_until_bench_refreshes(self):
+        self.m._stop_event.wait = Mock()
+        self.m.set_auto_accept(True)
+        for status in (0, 500, 200):
+            self.lcu.get.return_value = (None, status)
+            self.m._poll_once()
+            self.assertFalse(self.m.request_swap(0))
+            self.assertEqual(self.lcu.get.call_args.args[0], "/lol-champ-select/v1/session")
+        self.lcu.post.assert_not_called()
+        self.poll()
+        self.assertTrue(self.m.request_swap(0))
+
+    def test_pending_choice_does_not_resume_after_connection_error(self):
+        self.m.last_swap_time = self.now
+        self.m.request_swap(0)
+        self.m._stop_event.wait = Mock()
+        self.lcu.get.return_value = (None, 0)
+        self.m._poll_once()
+        self.now += 6
+        self.poll()
+        self.assertIsNone(self.m.pending_target)
+        self.lcu.post.assert_not_called()
+
+    def test_removed_card_prompts_reselection(self):
+        self.m.on_log = Mock()
+        self.poll(ids=(1,))
+        self.assertFalse(self.m.request_swap(1, expected_id=2))
+        self.m.on_log.assert_called_once_with("替补席已变化，请重新选择")
+        self.lcu.post.assert_not_called()
+
     def test_disable_bench_clears_pending_and_leaves(self):
         self.m.last_swap_time = self.now
         self.m.request_swap(0)
@@ -166,3 +224,39 @@ class MonitorTests(unittest.TestCase):
             if response != "None":
                 self.lcu.post.assert_not_called()
         self.lcu.post.assert_called_once_with("/lol-matchmaking/v1/ready-check/accept")
+
+    def test_new_ready_check_after_non_bench_game(self):
+        self.m._stop_event.wait = Mock()
+        self.m.set_auto_accept(True)
+        for _ in range(2):
+            self.lcu.get.side_effect = [
+                (None, 404),
+                ({"state": "InProgress", "playerResponse": "None"}, 200),
+                (session(enabled=False), 200),
+            ]
+            self.m._poll_once()
+            self.m._poll_once()
+        self.assertEqual(self.lcu.post.call_count, 2)
+
+    def test_manual_response_stops_ready_check_retry(self):
+        self.m._leave_champ_select()
+        self.m.set_auto_accept(True)
+        self.lcu.post.return_value = (False, 503, {})
+        for response in ("None", "Declined"):
+            self.lcu.get.return_value = ({"state": "InProgress", "playerResponse": response}, 200)
+            self.m._check_ready_check()
+        self.lcu.post.assert_called_once_with("/lol-matchmaking/v1/ready-check/accept")
+
+    def test_ready_check_failure_limit_and_reset(self):
+        self.m._leave_champ_select()
+        self.m.set_auto_accept(True)
+        for status, limit in ((400, 1), (503, 3), (0, 3)):
+            self.lcu.post.reset_mock()
+            self.lcu.post.return_value = (False, status, {})
+            self.lcu.get.return_value = ({"state": "InProgress", "playerResponse": "None"}, 200)
+            for _ in range(10):
+                self.m._check_ready_check()
+                self.now += 1.2
+            self.assertEqual(self.lcu.post.call_count, limit)
+            self.lcu.get.return_value = (None, 404)
+            self.m._check_ready_check()

@@ -60,6 +60,15 @@ class WindowTests(unittest.TestCase):
         self.assertTrue(all(c["image_visible"] for c in app._champ_rows[:3]))
         self.assertFalse(app._champ_rows[3]["image_visible"])
 
+        monitor._pause_bench()
+        render()
+        self.assertFalse(any(c["frame"].winfo_ismapped() for c in app._champ_rows))
+        self.assertEqual(app.countdown_label.cget("text"), "")
+        self.assertIn("暂停", app.state_label.cget("text"))
+        monitor._parse_session(session(range(1, 11), mine=11))
+        render()
+        self.assertTrue(all(c["frame"].winfo_ismapped() for c in app._champ_rows))
+
         first = app._champ_rows[0]
         monitor.last_swap_time = 99.0
         first["name"]._label.event_generate("<Button-1>")
