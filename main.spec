@@ -5,7 +5,6 @@ a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    # 供程序运行时设置窗口和任务栏图标。
     datas=[('lol.ico', '.')],
     hiddenimports=[],
     hookspath=[],

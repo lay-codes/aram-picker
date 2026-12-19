@@ -24,7 +24,6 @@ class MonitorTests(unittest.TestCase):
         names = ChampionNameMapper()
         names.name_map = {1: "A", 2: "B", 3: "C"}
         self.m = ChampSelectMonitor(self.lcu, names, clock=lambda: self.now)
-        # 在测试线程按确定顺序完成请求，不访问真实客户端。
         self.m._start_swap_request = self.m._execute_swap_http
         self.poll()
 
@@ -131,7 +130,7 @@ class MonitorTests(unittest.TestCase):
             return False, 503, {}
 
         self.lcu.post.side_effect = delayed_post
-        del self.m._start_swap_request  # 使用实际的后台交换线程
+        del self.m._start_swap_request
         self.m.request_swap(0)
         try:
             self.assertTrue(started.wait(2))

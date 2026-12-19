@@ -9,8 +9,6 @@ requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
 
 
 class LCUConnector:
-    """连接本机英雄联盟客户端接口。"""
-
     def __init__(self):
         self.port = None
         self.auth_token = None
@@ -43,7 +41,7 @@ class LCUConnector:
 
         for path in dict.fromkeys(paths):
             try:
-                # 锁文件的端口和令牌分别在第三、第四段
+                # lockfile: name:pid:port:password:protocol
                 parts = path.read_text(encoding="utf-8").strip().split(":")
                 if len(parts) < 5:
                     continue
@@ -129,8 +127,6 @@ class LCUConnector:
 
 
 class ChampionNameMapper:
-    """加载并缓存英雄中文名。"""
-
     def __init__(self, cache_file=None):
         self.name_map = {}
         self.cache_file = cache_file or self._default_cache_file()

@@ -23,7 +23,6 @@ def load_icon(data):
 
 
 def prepare_avatar(source, brightness=1.0):
-    """把方形头像裁成圆角；压暗时保留色相，只降低亮度。"""
     size = min(source.size)
     left = (source.width - size) // 2
     top = (source.height - size) // 2
@@ -42,8 +41,6 @@ def prepare_avatar(source, brightness=1.0):
 
 
 class IconLoader:
-    """从客户端本地资源配置按需取方形头像，独立会话避免和监控线程抢锁。"""
-
     def __init__(self, lcu, sink):
         self.lcu = lcu
         self._sink = sink
@@ -68,12 +65,12 @@ class IconLoader:
                 pass
 
     def _connection(self):
-        # 客户端重连会换端口和令牌，端口变了就重建会话。
         if not self.lcu.connected:
             return None
         if self._session is None or self._port != self.lcu.port:
             if self._session is not None:
                 self._session.close()
+            # 加载头像不占用换人请求的 HTTP 锁。
             self._session = requests.Session()
             self._session.auth = ("riot", self.lcu.auth_token)
             self._session.verify = False
@@ -101,7 +98,6 @@ class IconLoader:
             champion_id = self._queue.get()
             if champion_id is None:
                 return
-            # 线程必须活着：单个英雄取图失败只影响那一张，不能拖垮后续请求
             try:
                 data = self._fetch(champion_id)
             except Exception:

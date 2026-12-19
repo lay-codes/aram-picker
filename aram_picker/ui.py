@@ -36,7 +36,6 @@ class App(ctk.CTk):
         self.monitor = monitor
         self._in_champ_select = False
         self._last_signature = None
-        # 监控线程只投递事件，界面更新统一交给主线程处理
         self._events = queue.SimpleQueue()
         self._closing = False
         self._icon_images = {}
@@ -65,8 +64,6 @@ class App(ctk.CTk):
         self.after(100, self._drain_events)
 
     def _set_icon(self):
-        # PyInstaller 单文件模式会把 datas 解压到 sys._MEIPASS；源码运行时
-        # 则从项目根目录读取同一个 lol.ico。
         bundle_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
         icon_path = bundle_dir / "lol.ico"
         try:

@@ -114,7 +114,7 @@ class ChampSelectMonitor:
                 return False
 
             champion = dict(self.available_champions[index])
-            # 界面与轮询异步刷新，旧卡片不能操作同一位置的新英雄。
+            # 两次界面刷新之间，替补席顺序可能变了。
             if expected_id is not None and champion["id"] != expected_id:
                 self._log("替补席已变化，请重新选择")
                 return False
@@ -230,7 +230,7 @@ class ChampSelectMonitor:
             epoch = self._accept_epoch
         ready, status = self.lcu.get("/lol-matchmaking/v1/ready-check")
         with self._lock:
-            # 查询期间可能关闭了开关，甚至关闭后又重新打开。
+            # 重新开启自动接受时，忽略上次的查询结果。
             if epoch != self._accept_epoch or self._stop_event.is_set():
                 return
             if status == 404:
@@ -331,7 +331,6 @@ class ChampSelectMonitor:
                 self._clear_target_locked()
                 self._log("替补席已关闭，已取消交换")
             elif self._my_champion_id == target_id:
-                # 请求超时或等待冷却时，客户端也可能已经完成交换。
                 self.last_swap_time = now
                 self._display_target = self.pending_target
                 self.pending_target = None
@@ -340,7 +339,6 @@ class ChampSelectMonitor:
                 self._set_state(self.STATE_SWAPPED)
                 self._log(f"已交换: {name}")
             elif self.state == self.STATE_SWAPPING:
-                # 成功响应后只等待客户端确认，避免重复发起同一个交换。
                 if now - self._swap_started_at >= self.SWAP_MAX_WAIT:
                     self._clear_target_locked()
                     self._log(f"交换验证超时: {name}，已取消")
