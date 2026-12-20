@@ -6,13 +6,13 @@ from aram_picker.lcu import ChampionNameMapper
 from aram_picker.monitor import ChampSelectMonitor
 
 
-def session(ids=(1, 2), mine=3, enabled=True):
+def session(ids=(1, 2), mine=3, enabled=True, phase="FINALIZATION"):
     return {
         "localPlayerCellId": 0,
         "myTeam": [{"cellId": 0, "championId": mine}],
         "benchEnabled": enabled,
         "benchChampions": [{"championId": i} for i in ids],
-        "timer": {"adjustedTimeLeftInPhase": 20500},
+        "timer": {"phase": phase, "adjustedTimeLeftInPhase": 20500},
     }
 
 
@@ -30,6 +30,73 @@ class MonitorTests(unittest.TestCase):
     def poll(self, **kwargs):
         self.lcu.get.return_value = (session(**kwargs), 200)
         self.m._poll_once()
+
+    def test_bench_visible_during_initial_pick_waits_for_finalization(self):
+        self.poll(ids=(420, 142, 127), mine=1, phase="BAN_PICK")
+        self.assertTrue(self.m.request_swap(1, expected_id=142))
+        self.lcu.post.assert_not_called()
+        self.now += 10
+        self.poll(ids=(142, 420, 127), mine=1, phase="BAN_PICK")
+        self.assertEqual(self.m.state, self.m.STATE_PENDING)
+        self.lcu.post.assert_not_called()
+        self.poll(ids=(142, 420, 127), mine=1)
+        self.assertEqual(self.m.state, self.m.STATE_SWAPPING)
+        self.poll(ids=(1, 420, 127), mine=142)
+        self.assertEqual(self.m.state, self.m.STATE_SWAPPED)
+        self.lcu.post.assert_called_once_with("/lol-champ-select/v1/session/bench/swap/142")
+
+    def test_missing_current_champion_defers_swap(self):
+        self.poll(ids=(805,), mine=0, phase="BAN_PICK")
+        self.m.request_swap(0)
+        self.poll(ids=(805,), mine=0)
+        self.lcu.post.assert_not_called()
+        self.poll(ids=(805,), mine=112)
+        self.lcu.post.assert_called_once_with("/lol-champ-select/v1/session/bench/swap/805")
+
+    def test_initial_pick_can_be_changed_or_cancelled(self):
+        self.poll(phase="BAN_PICK")
+        self.m.request_swap(0)
+        self.m.request_swap(1)
+        self.assertEqual(self.m.pending_target["id"], 2)
+        self.assertTrue(self.m.request_swap(1))
+        self.poll()
+        self.lcu.post.assert_not_called()
+
+    def test_initial_choice_lost_before_finalization(self):
+        self.poll(phase="BAN_PICK")
+        self.m.request_swap(0)
+        self.poll(ids=(2,))
+        self.poll()
+        self.assertIsNone(self.m.pending_target)
+        self.lcu.post.assert_not_called()
+
+    def test_game_starting_drops_pending_choice(self):
+        self.m.last_swap_time = self.now
+        self.m.request_swap(0)
+        self.now += 6
+        self.poll(phase="GAME_STARTING")
+        self.assertFalse(self.m.request_swap(1))
+        self.assertIsNone(self.m.pending_target)
+        self.lcu.post.assert_not_called()
+
+    def test_pick_must_be_ready_when_worker_runs(self):
+        job = Mock()
+        self.m._start_swap_request = job
+        self.m.request_swap(0)
+        self.poll(phase="BAN_PICK")
+        self.m._execute_swap_http(*job.call_args.args)
+        self.lcu.post.assert_not_called()
+
+    def test_finalization_does_not_skip_cooldown(self):
+        self.poll(phase="BAN_PICK")
+        self.m.last_swap_time = self.now
+        self.m.request_swap(0)
+        self.now += 2
+        self.poll()
+        self.lcu.post.assert_not_called()
+        self.now += 3
+        self.poll()
+        self.lcu.post.assert_called_once_with("/lol-champ-select/v1/session/bench/swap/1")
 
     def test_old_card_does_not_swap_or_cancel_a_different_target(self):
         self.poll(ids=(2, 1))
@@ -158,12 +225,17 @@ class MonitorTests(unittest.TestCase):
         self.assertIsNone(self.m.pending_target)
 
     def test_success_without_confirmation_is_not_reposted(self):
+        messages = []
+        self.m.on_log = messages.append
         self.m.request_swap(0)
         for _ in range(12):
             self.now += 1
             self.poll()
         self.assertEqual(self.m.state, self.m.STATE_READY)
         self.assertEqual(self.lcu.post.call_count, 1)
+        self.assertIn("HTTP 204", messages[-1])
+        self.assertIn("仍在替补席", messages[-1])
+        self.assertIn("当前英雄: C", messages[-1])
 
     def test_worker_from_previous_session_cannot_post(self):
         job = Mock()

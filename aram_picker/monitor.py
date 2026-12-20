@@ -31,6 +31,7 @@ class ChampSelectMonitor:
 
         self.in_champ_select = False
         self._game_id = None
+        self._phase = None
         self.available_champions = []
         self.countdown = 0
         self.bench_enabled = False
@@ -44,6 +45,7 @@ class ChampSelectMonitor:
         self._swap_attempts = 0
         self._swapped_at = 0.0
         self._swap_started_at = 0.0
+        self._swap_http_status = None
         self._swap_epoch = 0
 
         self._fail_count = 0
@@ -75,6 +77,7 @@ class ChampSelectMonitor:
                     else ""
                 ),
                 "bench_enabled": self.bench_enabled,
+                "waiting_for_pick": not self._pick_ready(),
                 "cooldown_remaining": self.get_cooldown_remaining(),
                 "retry_remaining": max(0.0, self._retry_after - self._clock()),
                 "is_cooldown_over": self._is_cooldown_over(),
@@ -131,7 +134,10 @@ class ChampSelectMonitor:
             self.pending_target = champion
             self._display_target = champion
 
-            if self._is_cooldown_over():
+            if not self._pick_ready():
+                self._set_state(self.STATE_PENDING)
+                self._log(f"已登记: {champion['name']}，等待初选完成")
+            elif self._is_cooldown_over():
                 job = self._prepare_swap_locked()
             else:
                 self._set_state(self.STATE_PENDING)
@@ -209,7 +215,8 @@ class ChampSelectMonitor:
 
         self._fail_count = 0
         self._accept_attempts_left = self.ACCEPT_MAX_ATTEMPTS
-        if not session.get("benchEnabled"):
+        phase = (session.get("timer") or {}).get("phase")
+        if not session.get("benchEnabled") or phase == "GAME_STARTING":
             if self.in_champ_select:
                 self._leave_champ_select()
             return
@@ -305,6 +312,7 @@ class ChampSelectMonitor:
         with self._lock:
             self.in_champ_select = False
             self._game_id = None
+            self._phase = None
             self.available_champions = []
             self.countdown = 0
             self.bench_enabled = False
@@ -354,6 +362,7 @@ class ChampSelectMonitor:
                     self._clear_target_locked()
                     self._log("当前英雄已更换，已取消原来的选择")
             self.countdown = countdown
+            self._phase = timer.get("phase")
             self._my_champion_id = my_champion_id
             self.bench_enabled = bool(session.get("benchEnabled", False))
             self.available_champions = available
@@ -384,13 +393,22 @@ class ChampSelectMonitor:
                 self._log(f"已交换: {name}")
             elif self.state == self.STATE_SWAPPING:
                 if now - self._swap_started_at >= self.SWAP_MAX_WAIT:
+                    current = (
+                        self.name_mapper.get_name(self._my_champion_id)
+                        if self._my_champion_id else "未知"
+                    )
+                    bench = "仍在替补席" if self._on_bench(target_id) else "已离开替补席"
+                    response = (
+                        f"HTTP {self._swap_http_status}"
+                        if self._swap_http_status else "未收到响应"
+                    )
                     self._clear_target_locked()
-                    self._log(f"交换验证超时: {name}，已取消")
+                    self._log(f"交换验证超时: {name}{bench}，当前英雄: {current}（{response}）")
             elif self.state == self.STATE_PENDING:
                 if not self._on_bench(target_id):
                     self._clear_target_locked()
                     self._log(f"{name} 被队友换走，已取消等待")
-                elif self._is_cooldown_over() and now >= self._retry_after:
+                elif self._pick_ready() and self._is_cooldown_over() and now >= self._retry_after:
                     job = self._prepare_swap_locked()
 
         if job:
@@ -399,11 +417,16 @@ class ChampSelectMonitor:
     def _on_bench(self, champion_id):
         return any(item["id"] == champion_id for item in self.available_champions)
 
+    def _pick_ready(self):
+        # BAN_PICK 阶段换人也可能返回 204，但实际未交换。
+        return self._phase == "FINALIZATION" and (self._my_champion_id or 0) > 0
+
     def _prepare_swap_locked(self):
         self._swap_epoch += 1
         self._swap_attempts += 1
         self._retry_after = 0.0
         self._swap_started_at = self._clock()
+        self._swap_http_status = None
         self._set_state(self.STATE_SWAPPING)
         return dict(self.pending_target), self._swap_epoch
 
@@ -430,6 +453,7 @@ class ChampSelectMonitor:
                 return
             if (
                 not self.bench_enabled
+                or not self._pick_ready()
                 or not self._on_bench(target_id)
                 or self._my_champion_id == target_id
             ):
@@ -440,11 +464,11 @@ class ChampSelectMonitor:
         success, status, body = self.lcu.post(
             f"/lol-champ-select/v1/session/bench/swap/{target_id}"
         )
-        if success:
-            return
-
         with self._lock:
             if not self._active_swap(epoch):
+                return
+            if success:
+                self._swap_http_status = status
                 return
             message = ""
             if isinstance(body, dict):

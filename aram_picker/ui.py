@@ -11,6 +11,7 @@ from .icons import (
     IconLoader,
     load_icon,
     prepare_avatar,
+    selection_badge,
 )
 from .lcu import ChampionNameMapper, LCUConnector
 from .monitor import ChampSelectMonitor
@@ -51,11 +52,14 @@ class App(ctk.CTk):
         self.geometry("700x580")
         self.resizable(False, False)
         self.attributes("-topmost", False)
-        self.grid_columnconfigure(0, weight=1, minsize=300)
-        self.grid_columnconfigure(1, weight=1, minsize=380)
+        self.grid_columnconfigure(0, weight=45, uniform="panels")
+        self.grid_columnconfigure(1, weight=55, uniform="panels")
         self.grid_rowconfigure(1, weight=1)
         self.protocol("WM_DELETE_WINDOW", self._close)
 
+        self._unchecked = ctk.CTkImage(selection_badge(), size=(18, 18))
+        self._checked = ctk.CTkImage(selection_badge("#FFD93D"), size=(18, 18))
+        self._confirmed = ctk.CTkImage(selection_badge("#4ECDC4"), size=(16, 16))
         self._set_icon()
         self._build_status_bar()
         self._build_left_panel()
@@ -74,7 +78,7 @@ class App(ctk.CTk):
     def _connect_monitor_events(self):
         self.monitor.on_enter = lambda: self._events.put(("enter", None))
         self.monitor.on_leave = lambda: self._events.put(("leave", None))
-        self.monitor.on_state_change = lambda state: self._events.put(("state", state))
+        self.monitor.on_state_change = lambda _: self._events.put(("update", None))
         self.monitor.on_log = lambda message: self._events.put(("log", message))
         self.monitor.on_update = lambda: self._events.put(("update", None))
         self.monitor.on_connection_change = lambda connected: self._events.put(
@@ -96,8 +100,6 @@ class App(ctk.CTk):
                 self._show_champ_select()
             elif event == "leave":
                 self._leave_champ_select()
-            elif event == "state":
-                self._update_state_label(str(value))
             elif event == "log":
                 self._append_log(str(value))
             elif event == "connection":
@@ -127,9 +129,12 @@ class App(ctk.CTk):
         )
         self.status_label.grid(row=0, column=0, sticky="w", padx=12, pady=10)
 
-        self.auto_accept_switch = ctk.CTkSwitch(
+        self.auto_accept_switch = ctk.CTkCheckBox(
             status_frame,
             text="自动接受对局",
+            checkbox_width=18, checkbox_height=18, border_width=2, corner_radius=5,
+            fg_color="#4ECDC4", hover_color="#64DECF", checkmark_color="#141922",
+            border_color="#8992A6",
             font=ctk.CTkFont(size=13),
             command=self._toggle_auto_accept,
         )
@@ -138,6 +143,8 @@ class App(ctk.CTk):
         self.countdown_label = ctk.CTkLabel(
             status_frame,
             text="",
+            width=54,
+            anchor="e",
             font=ctk.CTkFont(size=24, weight="bold"),
             text_color="#FF6B6B",
         )
@@ -150,21 +157,17 @@ class App(ctk.CTk):
         left_frame.grid_rowconfigure(2, weight=1)
 
         info_frame = ctk.CTkFrame(left_frame, fg_color="transparent")
-        info_frame.grid(row=0, column=0, sticky="ew", padx=8, pady=(6, 2))
-        info_frame.grid_columnconfigure(0, weight=1)
+        info_frame.grid(row=0, column=0, sticky="ew", padx=12, pady=(8, 4))
         info_frame.grid_columnconfigure(1, weight=1)
 
-        my_champ_box = ctk.CTkFrame(info_frame, fg_color="transparent")
-        my_champ_box.grid(row=0, column=0, sticky="w", padx=8, pady=4)
-
         self.my_avatar_box = ctk.CTkFrame(
-            my_champ_box,
+            info_frame,
             width=MY_AVATAR_SIZE,
             height=MY_AVATAR_SIZE,
             corner_radius=5,
             fg_color=PLACEHOLDER_BG,
         )
-        self.my_avatar_box.grid(row=0, column=0, padx=(0, 8))
+        self.my_avatar_box.grid(row=0, column=0, rowspan=2, padx=(0, 8))
         self.my_avatar_box.grid_propagate(False)
 
         self.my_champ_glyph = ctk.CTkLabel(
@@ -182,23 +185,34 @@ class App(ctk.CTk):
         )
         self._my_icon_visible = False
 
+        caption = ctk.CTkFrame(info_frame, fg_color="transparent")
+        caption.grid(row=0, column=1, sticky="w")
+        ctk.CTkLabel(
+            caption, text="当前英雄", height=16, text_color="#A7ADBA",
+            font=ctk.CTkFont(size=12),
+        ).grid(row=0, column=0)
         self.my_champ_label = ctk.CTkLabel(
-            my_champ_box,
-            text="当前英雄: -",
+            info_frame,
+            text="-",
+            height=22,
             font=ctk.CTkFont(size=15, weight="bold"),
             anchor="w",
-            text_color="#4ECDC4",
+            text_color="#F0F2F6",
         )
-        self.my_champ_label.grid(row=0, column=1, sticky="w")
+        self.my_champ_label.grid(row=1, column=1, sticky="ew")
+        self.my_champ_mark = ctk.CTkLabel(
+            caption, text="", image=self._confirmed, width=16, height=16
+        )
+        self.my_champ_mark.grid(row=0, column=1, padx=(6, 0))
+        self.my_champ_mark.grid_remove()
 
         self.state_label = ctk.CTkLabel(
             info_frame,
-            text="状态: 等待",
-            font=ctk.CTkFont(size=15, weight="bold"),
-            text_color="gray",
-            anchor="e",
+            text="等待", width=86, height=26, corner_radius=7,
+            font=ctk.CTkFont(size=13, weight="bold"),
+            text_color="#BBC2CF", fg_color="#353943",
         )
-        self.state_label.grid(row=0, column=1, sticky="e", padx=8, pady=4)
+        self.state_label.grid(row=0, column=2, rowspan=2, sticky="e", padx=(8, 0))
 
         separator = ctk.CTkFrame(left_frame, height=2, fg_color="#333333")
         separator.grid(row=1, column=0, sticky="ew", padx=8, pady=2)
@@ -230,13 +244,22 @@ class App(ctk.CTk):
             log_frame,
             font=ctk.CTkFont(size=13),
             state="disabled",
-            wrap="word",
+            wrap="char",
+            border_spacing=8,
+            spacing1=3, spacing2=2, spacing3=3,
             text_color="#CCCCCC",
         )
         self.log_textbox.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 8))
         for tag, color in self.LOG_COLORS.items():
             self.log_textbox.tag_config(tag, foreground=color)
+        self.log_textbox.tag_config("time", foreground="#929CAB")
+        self.log_textbox.bind("<Configure>", self._layout_log)
         self.log_textbox.bind("<Button-3>", self._show_log_menu)
+
+    def _layout_log(self, event):
+        font = event.widget.cget("font")
+        indent = int(self.tk.call("font", "measure", font, "00:00:00   "))
+        self.log_textbox.tag_config("entry", lmargin2=indent, tabs=(indent,))
 
     def _show_log_menu(self, event):
         menu = tk.Menu(self, tearoff=0)
@@ -287,24 +310,22 @@ class App(ctk.CTk):
         color = "#4ECDC4" if self.lcu.connected else "#FF6B6B"
         self.status_label.configure(text=text, text_color=color)
         self.countdown_label.configure(text="")
-        self.my_champ_label.configure(text="当前英雄: -")
-        self._show_my_avatar_placeholder("-")
-        self.state_label.configure(text="状态: 等待", text_color="gray")
+        self._update_my_champion(0, "")
+        self._set_status("等待")
         for card in self._champ_rows:
             card["frame"].grid_remove()
         self._last_signature = None
         self._icon_failed.clear()
 
-    def _update_state_label(self, state):
-        labels = {
-            ChampSelectMonitor.STATE_IDLE: ("等待选人", "gray"),
-            ChampSelectMonitor.STATE_READY: ("就绪", "#4ECDC4"),
-            ChampSelectMonitor.STATE_PENDING: ("等待冷却", "#FFD93D"),
-            ChampSelectMonitor.STATE_SWAPPING: ("交换中", "#FF6B6B"),
-            ChampSelectMonitor.STATE_SWAPPED: ("已交换", "#4ECDC4"),
+    def _set_status(self, text, tone="idle"):
+        colors = {
+            "idle": ("#BBC2CF", "#353943"),
+            "ready": ("#64DFCD", "#193D39"),
+            "waiting": ("#FFDB6B", "#483A1F"),
+            "active": ("#9EC9FF", "#243956"),
         }
-        text, color = labels.get(state, (state, "gray"))
-        self.state_label.configure(text=f"状态: {text}", text_color=color)
+        fg, bg = colors[tone]
+        self.state_label.configure(text=text, text_color=fg, fg_color=bg)
 
     @staticmethod
     def _log_tag(message):
@@ -319,9 +340,8 @@ class App(ctk.CTk):
     def _append_log(self, message):
         timestamp = time.strftime("%H:%M:%S")
         self.log_textbox.configure(state="normal")
-        self.log_textbox.insert(
-            "end", f"[{timestamp}] {message}\n", self._log_tag(message)
-        )
+        self.log_textbox.insert("end", f"{timestamp}\t", ("entry", "time"))
+        self.log_textbox.insert("end", message + "\n", ("entry", self._log_tag(message)))
         self.log_textbox.see("end")
         self.log_textbox.configure(state="disabled")
 
@@ -332,7 +352,7 @@ class App(ctk.CTk):
         if not snapshot["bench_enabled"]:
             self.status_label.configure(text="正在重新获取选人信息...", text_color="#FFD93D")
             self.countdown_label.configure(text="")
-            self.state_label.configure(text="状态: 暂停", text_color="gray")
+            self._set_status("暂停")
             for card in self._champ_rows:
                 card["frame"].grid_remove()
             self._last_signature = None
@@ -345,21 +365,28 @@ class App(ctk.CTk):
 
         state = snapshot["state"]
         pending = snapshot["pending_target"]
-        if state == ChampSelectMonitor.STATE_PENDING and pending and snapshot["retry_remaining"]:
+        if snapshot["waiting_for_pick"] and state in (
+            ChampSelectMonitor.STATE_READY, ChampSelectMonitor.STATE_PENDING
+        ):
+            text = (
+                f"已登记: {pending['name']}，等待初选完成"
+                if pending else "初选中，可提前选择替补英雄"
+            )
+            self.status_label.configure(text=text, text_color="#FFD93D")
+            self._set_status("已登记" if pending else "初选中", "waiting")
+        elif state == ChampSelectMonitor.STATE_PENDING and pending and snapshot["retry_remaining"]:
             remaining = snapshot["retry_remaining"]
             self.status_label.configure(
                 text=f"重试: {pending['name']} ({remaining:.1f}s)", text_color="#FFD93D"
             )
-            self.state_label.configure(text="状态: 待重试", text_color="#FFD93D")
+            self._set_status("待重试", "waiting")
         elif state == ChampSelectMonitor.STATE_PENDING and pending:
             remaining = snapshot["cooldown_remaining"]
             self.status_label.configure(
                 text=f"等待: {pending['name']} (冷却 {remaining:.1f}s)",
                 text_color="#FFD93D",
             )
-            self.state_label.configure(
-                text=f"冷却: {remaining:.1f}s", text_color="#FFD93D"
-            )
+            self._set_status(f"冷却 {remaining:.1f}s", "waiting")
         elif state == ChampSelectMonitor.STATE_READY:
             text = (
                 "左键选择 / 取消选择"
@@ -367,27 +394,25 @@ class App(ctk.CTk):
                 else "等待替补席加载..."
             )
             self.status_label.configure(text=text, text_color="#4ECDC4")
-            self.state_label.configure(text="状态: 就绪", text_color="#4ECDC4")
+            self._set_status("就绪", "ready")
         elif state == ChampSelectMonitor.STATE_SWAPPING:
-            self.status_label.configure(text="交换验证中...", text_color="#FF6B6B")
-            self.state_label.configure(text="状态: 交换中", text_color="#FF6B6B")
+            self.status_label.configure(text="交换验证中...", text_color="#9EC9FF")
+            self._set_status("交换中", "active")
         elif state == ChampSelectMonitor.STATE_SWAPPED:
             swapped = snapshot["display_target"]
             text = f"已交换: {swapped['name']}" if swapped else "交换成功!"
             self.status_label.configure(text=text, text_color="#4ECDC4")
-            self.state_label.configure(text="状态: 已交换", text_color="#4ECDC4")
+            self._set_status("已交换", "ready")
 
         champions = snapshot["available_champions"][:10]
         self._ensure_icons([item["id"] for item in champions], my_champion_id)
 
-        target = pending or snapshot["display_target"]
-        target_id = target["id"] if target else None
+        target_id = pending["id"] if pending else None
         on_cooldown = not snapshot["is_cooldown_over"]
         signature = (
             tuple((item["id"], item["name"]) for item in champions),
             target_id,
             on_cooldown,
-            state,
             my_champion_id,
             tuple(item["id"] in self._icon_images for item in champions),
             my_champion_id in self._my_icon_images,
@@ -404,7 +429,6 @@ class App(ctk.CTk):
                 champion,
                 champion["id"] == target_id,
                 on_cooldown,
-                state,
             )
         for index in range(len(champions), len(self._champ_rows)):
             self._champ_rows[index]["frame"].grid_remove()
@@ -448,27 +472,24 @@ class App(ctk.CTk):
         )
 
         number = ctk.CTkLabel(
-            avatar_box,
+            frame,
             text=str(index + 1),
             width=18,
             height=18,
             corner_radius=4,
-            fg_color="#101014",
-            text_color="#AAAAAA",
+            fg_color="transparent",
+            text_color="#9AA3B6",
             font=ctk.CTkFont(size=11, weight="bold"),
         )
-        number.place(x=2, y=2)
+        number.place(x=5, y=5)
 
         mark = ctk.CTkLabel(
-            avatar_box,
+            frame,
             text="",
-            width=20,
-            height=20,
-            corner_radius=10,
-            fg_color="transparent",
-            font=ctk.CTkFont(size=13, weight="bold"),
+            image=self._unchecked,
+            width=18, height=18,
         )
-        mark.place(relx=1.0, x=-2, y=2, anchor="ne")
+        mark.place(relx=1.0, x=-7, y=7, anchor="ne")
 
         name_font = ctk.CTkFont(size=12)
         name_font_bold = ctk.CTkFont(size=12, weight="bold")
@@ -479,7 +500,7 @@ class App(ctk.CTk):
             font=name_font,
             text_color="#FFFFFF",
         )
-        name.grid(row=1, column=0, pady=(0, 2))
+        name.grid(row=1, column=0, pady=(0, 5))
 
         card = {
             "champion_id": None,
@@ -494,7 +515,6 @@ class App(ctk.CTk):
             "name_font": name_font,
             "name_font_bold": name_font_bold,
             "selected": False,
-            "state": ChampSelectMonitor.STATE_IDLE,
             "hovered": False,
         }
 
@@ -515,7 +535,7 @@ class App(ctk.CTk):
             widget.bind("<Leave>", unhighlight)
         self._champ_rows.append(card)
 
-    def _update_champ_card(self, index, champion, selected, on_cooldown, state):
+    def _update_champ_card(self, index, champion, selected, on_cooldown):
         card = self._champ_rows[index]
         frame = card["frame"]
         if not frame.winfo_ismapped():
@@ -523,19 +543,14 @@ class App(ctk.CTk):
 
         card["champion_id"] = champion["id"]
         card["selected"] = selected
-        card["state"] = state
         self._apply_card_colors(card)
         card["number"].configure(text=str(index + 1))
 
         name = champion["name"]
-        if selected and state == ChampSelectMonitor.STATE_SWAPPING:
-            color = "#FF6B6B"
-        elif selected and state == ChampSelectMonitor.STATE_SWAPPED:
-            color = "#4ECDC4"
-        elif selected:
+        if selected:
             color = "#FFD93D"
         elif on_cooldown:
-            color = "#888888"
+            color = "#A7ADBA"
         else:
             color = "#FFFFFF"
         card["name"].configure(
@@ -562,28 +577,13 @@ class App(ctk.CTk):
             card["glyph"].configure(text=name[:1] if name else "?")
             card["glyph"].place(relx=0.5, rely=0.5, anchor="center")
 
-        mark, mark_color = "", "#4ECDC4"
-        if selected and state == ChampSelectMonitor.STATE_SWAPPING:
-            mark, mark_color = "⟳", "#FF6B6B"
-        elif selected and state == ChampSelectMonitor.STATE_SWAPPED:
-            mark, mark_color = "✓", "#4ECDC4"
-        card["mark"].configure(
-            text=mark,
-            text_color=mark_color,
-            fg_color="#101014" if mark else "transparent",
-        )
+        card["mark"].configure(image=self._checked if selected else self._unchecked)
 
     def _apply_card_colors(self, card):
         selected = card["selected"]
-        state = card["state"]
         hovered = card["hovered"]
         if selected:
-            if state == ChampSelectMonitor.STATE_SWAPPING:
-                border = "#FF6B6B"
-            elif state == ChampSelectMonitor.STATE_SWAPPED:
-                border = "#4ECDC4"
-            else:
-                border = "#FFD93D"
+            border = "#FFD93D"
             background = CARD_BG_HOVER_SELECTED if hovered else CARD_BG_SELECTED
         else:
             border = CARD_BG
@@ -591,9 +591,11 @@ class App(ctk.CTk):
         card["frame"].configure(fg_color=background, border_color=border)
 
     def _update_my_champion(self, champion_id, champion_name):
-        self.my_champ_label.configure(
-            text=f"当前英雄: {champion_name}" if champion_name else "当前英雄: -"
-        )
+        self.my_champ_label.configure(text=champion_name or "-")
+        if champion_id:
+            self.my_champ_mark.grid()
+        else:
+            self.my_champ_mark.grid_remove()
         icon = self._my_icon_images.get(champion_id)
         if icon is None:
             self._show_my_avatar_placeholder(champion_name[:1] if champion_name else "-")

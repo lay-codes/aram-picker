@@ -9,8 +9,19 @@ from urllib3.exceptions import InsecureRequestWarning
 requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
 
 AVATAR_SIZE = 52
-MY_AVATAR_SIZE = 24
-COOLDOWN_BRIGHTNESS = 0.55
+MY_AVATAR_SIZE = 34
+COOLDOWN_BRIGHTNESS = 0.68
+
+
+def selection_badge(color=None):
+    image = Image.new("RGBA", (72, 72))
+    draw = ImageDraw.Draw(image)
+    if color:
+        draw.rounded_rectangle((2, 2, 69, 69), radius=18, fill=color)
+        draw.line([(17, 36), (30, 49), (55, 22)], fill="#141922", width=9, joint="curve")
+    else:
+        draw.rounded_rectangle((5, 5, 66, 66), radius=16, outline="#626A7D", width=5)
+    return image
 
 
 def load_icon(data):
